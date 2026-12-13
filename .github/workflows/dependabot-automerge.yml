@@ -1,0 +1,47 @@
+name: dependabot-automerge
+
+# Dependabot opens the pull request; this asks GitHub to merge it, and then has no further
+# opinion. Arming auto-merge is not merging: the protection rule on `main` is still what decides,
+# so a bump that fails a gate — the crate-count ratchet in `scripts/check-linux-deps.sh`, most
+# often — waits for a person instead of landing.
+#
+# `pull_request`, for the reason `ci.yml` gives: nothing here runs the pull request's code. It reads
+# the commit message and calls the API, no checkout at all. Dependabot's runs get a read-only token
+# by default; the `permissions` block is what raises it, and it is the only way this works without a
+# personal token.
+# https://docs.github.com/en/code-security/tutorials/secure-your-dependencies/automate-dependabot-with-actions
+on:
+  pull_request:
+
+# Write scope for the merge alone. There is no build in this job and nothing to push.
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: dependabot-automerge-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  arm:
+    runs-on: ubuntu-24.04
+    # Dependabot only: a person's pull request is a request, and it says when.
+    if: github.event.pull_request.user.login == 'dependabot[bot]'
+    steps:
+      - name: Arm auto-merge
+        # Dependabot writes the update type into a trailer at the end of its commit message — the
+        # same one `dependabot/fetch-metadata` parses, and it is all this needs. A major version is
+        # a decision about behaviour rather than a number, so it is left for a person; a group that
+        # contains one is left with it, because the group is one merge.
+        #
+        # `--squash` because `main`'s history is one commit per pull request.
+        run: |
+          if gh pr view "$PR_URL" --json commits --jq '.commits[].messageBody' |
+               grep -q 'update-type: version-update:semver-major'; then
+            echo "a major bump is a decision, not a chore: leaving this one for a person"
+            exit 0
+          fi
+          gh pr merge --auto --squash "$PR_URL"
+        env:
+          PR_URL: ${{ github.event.pull_request.html_url }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
