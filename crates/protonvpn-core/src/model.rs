@@ -178,9 +178,10 @@ impl PortForwarding {
     }
 }
 
-/// Where a ground-truth reading came from. One service for the whole session, so that two readings
-/// can be held side by side by eye without a GeoIP database's opinion in between — the application
-/// itself compares nothing (`docs/architecture.md` §8).
+/// Where a ground-truth reading came from. One service for as long as it answers, so that two
+/// readings can be held side by side by eye without a GeoIP database's opinion in between — the
+/// application itself compares nothing (`docs/architecture.md` §8). A service that refuses is
+/// replaced, and every reading carries the name of the one that gave it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProbeEndpoint {
     IfConfigCo,

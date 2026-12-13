@@ -392,8 +392,9 @@ pub struct EngineOptions {
     /// was not made as a release: it has nothing to compare itself with, and says so rather than
     /// guessing in either direction.
     pub version: Option<Version>,
-    /// argv[0] for the updater. `curl` in production, and a test seam for the same reason
-    /// `program` is one. Nothing else is ever run (exception #4).
+    /// argv[0] for `curl`, in the updater and in the ground-truth probe. `curl` in production, and
+    /// a test seam for the same reason `program` is one. Nothing else is ever run (exceptions #1
+    /// and #4).
     pub curl: String,
     /// The AppImage this process was started from, when it was one. `None` means there is nothing
     /// here that may replace itself — a tarball install, a `cargo run` — and the updater then
@@ -883,7 +884,11 @@ impl Engine {
                 duration,
             } => {
                 self.probe_in_flight = false;
-                let answered = result.is_ok();
+                // A service that answered with a refusal or with something unreadable is not a
+                // source any more: `ipinfo.io` rate-limits anonymous callers, and pinning the
+                // session to a 429 would leave the card without a reading until the next start.
+                let refused = result.as_ref().err().is_some_and(ProbeError::spoke);
+                let answered = result.is_ok() || refused;
                 if target != ProbeTarget::Watch {
                     // A background check is not an invocation the user asked for; the console is
                     // for what we ran, so only a conclusion gets a line (§13).
@@ -891,14 +896,28 @@ impl Engine {
                         Ok(reading) => vec![describe_reading(reading)],
                         Err(error) => vec![error.describe(&self.i18n)],
                     };
-                    self.record_note(
-                        format!("curl -sS --max-time 8 --ipv4 {}", endpoint.url()),
+                    // `exit 0` under a failed `curl` would contradict the line above it.
+                    let exit = match &result {
+                        Ok(_) | Err(ProbeError::Unparseable(_)) => Some(0),
+                        Err(ProbeError::CurlFailed { code, .. }) => {
+                            code.and_then(|code| u32::try_from(code).ok())
+                        }
+                        Err(ProbeError::CurlMissing(_)) => None,
+                    };
+                    self.record_note_with_exit(
+                        probe::command(&self.curl, endpoint, probe::Family::V4),
                         lines,
                         started_at,
                         duration,
+                        exit,
                     );
                 }
                 self.apply_probe(result, started_at);
+                if refused {
+                    // Pick again now, not on the next connect, which may be hours away.
+                    self.probe = None;
+                    self.choose_probe_async();
+                }
                 if target == ProbeTarget::Watch {
                     self.judge_watch(answered);
                 }
@@ -1055,6 +1074,19 @@ impl Engine {
         started_at: SystemTime,
         duration: Duration,
     ) {
+        self.record_note_with_exit(display, lines, started_at, duration, Some(0));
+    }
+
+    /// The same, under the exit code the command it describes really finished with: a note about a
+    /// failed `curl` must not have `exit 0` printed under it.
+    fn record_note_with_exit(
+        &mut self,
+        display: String,
+        lines: Vec<String>,
+        started_at: SystemTime,
+        duration: Duration,
+        exit: Option<u32>,
+    ) {
         let id = self.next_invocation_id();
         let mut bus = self
             .bus
@@ -1072,7 +1104,7 @@ impl Engine {
         for line in lines {
             bus.push_line(id, line, at);
         }
-        bus.finish(id, Some(0), duration, at);
+        bus.finish(id, exit, duration, at);
     }
 
     fn drain_runner_events(&mut self) {
@@ -1452,11 +1484,14 @@ impl Engine {
         }
         self.probe_in_flight = true;
         let tx = self.tx.clone();
+        let curl = self.curl.clone();
         thread::Builder::new()
             .name("protonvpn-probe".into())
             .spawn(move || {
-                let chosen = Probe::choose();
-                let reading = chosen.as_ref().map(|probe| probe.read(probe::Family::V4));
+                let chosen = Probe::choose(&curl);
+                let reading = chosen
+                    .as_ref()
+                    .map(|probe| probe.read(&curl, probe::Family::V4));
                 let _ = tx.send(Request::ProbeChosen { chosen, reading });
             })
             .ok();
@@ -1480,11 +1515,12 @@ impl Engine {
         };
         self.probe_in_flight = true;
         let tx = self.tx.clone();
+        let curl = self.curl.clone();
         thread::Builder::new()
             .name("protonvpn-probe-reading".into())
             .spawn(move || {
                 let started_at = SystemTime::now();
-                let result = probe.read(probe::Family::V4);
+                let result = probe.read(&curl, probe::Family::V4);
                 let duration = since(started_at);
                 let _ = tx.send(Request::ProbeFinished {
                     target,
@@ -1502,10 +1538,10 @@ impl Engine {
             self.note(&self.i18n.engine_probe_disabled());
             return;
         }
-        if self.probe.is_none() {
-            self.note(&self.i18n.engine_probe_unavailable());
-            return;
-        }
+        // With no source pinned — every service refused at startup, say — asking again is the
+        // same question: the chain picks one, and that reading is the answer. A button that
+        // answered "no service answered" without asking them again would be dead until a
+        // reconnect.
         self.probe_async(ProbeTarget::Current);
     }
 
@@ -2415,6 +2451,52 @@ esac
         path
     }
 
+    /// A stand-in for `curl` in the probe's chain (exception #1), so no test reaches the network.
+    ///
+    /// It tells the chain's story: the first look at `ifconfig.co` fails the way an unreachable
+    /// host does, so the session pins `ipinfo.io`; from then on `ipinfo.io` refuses with the 429 it
+    /// really sends anonymous callers — `curl -f`, so exit code 22 — and `ifconfig.co` answers.
+    fn write_stand_in_curl(dir: &std::path::Path) -> PathBuf {
+        let path = dir.join("curl");
+        let script = r#"#!/bin/sh
+# The URL is the last word of every probe invocation.
+for url in "$@"; do :; done
+case "$url" in
+  *ifconfig.co*)
+    if [ -f "$0.seen" ]; then
+      echo '{"ip":"146.70.48.13","country_iso":"IE","asn":9009,"asn_org":"M247 Europe SRL"}'
+    else
+      : > "$0.seen"
+      echo "curl: (7) Failed to connect to ifconfig.co" >&2
+      exit 7
+    fi
+    ;;
+  *ipinfo.io*)
+    # The chain calls the service once to pick it and once more for the reading the card shows;
+    # from the third call on this caller is rate-limited, as a real one would be.
+    calls=$(cat "$0.ipinfo" 2>/dev/null || echo 0)
+    calls=$((calls + 1))
+    echo "$calls" > "$0.ipinfo"
+    if [ "$calls" -gt 2 ]; then
+      echo "curl: (22) The requested URL returned error: 429" >&2
+      exit 22
+    fi
+    echo '{"ip":"10.2.0.2","country":"NL","org":"AS208172 Proton AG"}'
+    ;;
+  *)
+    echo "curl: (7) Failed to connect" >&2
+    exit 7
+    ;;
+esac
+"#;
+        let mut file = fs::File::create(&path).unwrap();
+        file.write_all(script.as_bytes()).unwrap();
+        let mut permissions = file.metadata().unwrap().permissions();
+        permissions.set_mode(0o755);
+        fs::set_permissions(&path, permissions).unwrap();
+        path
+    }
+
     struct TempDir(PathBuf);
 
     impl TempDir {
@@ -2485,6 +2567,28 @@ esac
         start_with(dir, config, test_route(LAN))
     }
 
+    /// An engine with the egress probe on and a stand-in `curl`, so the whole chain runs offline.
+    fn start_probing(dir: &TempDir, curl: String) -> EngineHandle {
+        let program = write_stand_in(dir.path());
+        let options = EngineOptions {
+            cwd: dir.path().to_path_buf(),
+            store: ConfigStore::at(dir.path().join("config.json")),
+            config: Config {
+                probe_enabled: true,
+                ..Default::default()
+            },
+            tray: None,
+            locale: Locale::SOURCE,
+            program: program.to_string_lossy().into_owned(),
+            route: test_route(LAN) as Arc<dyn RouteProbe>,
+            version: None,
+            curl,
+            installed: None,
+            update_delay: Duration::from_secs(3600),
+        };
+        spawn(options)
+    }
+
     /// Waits for a condition on the published state. Returns `None` on timeout, so a failing test
     /// reports what it actually saw instead of hanging.
     fn wait_for(
@@ -2552,6 +2656,81 @@ esac
         // events of the `info` child that is still running, so waiting for it while holding the
         // lock is a deadlock with a five-second fuse. That is the fuse this test tripped on a
         // loaded CI runner — and why every other test in this file drops the guard first.
+        drop(bus);
+
+        assert!(handle.shutdown(Duration::from_secs(5)));
+    }
+
+    /// The bug this pins, from live use: `ipinfo.io` rate-limits anonymous callers and answers
+    /// `429 Rate limit hit`. `curl` without `-f` calls that a success, so the body arrived as an
+    /// unreadable answer — the console said the answer could not be parsed when the answer said
+    /// exactly what was wrong — and the session stayed pinned to a service that refused it, leaving
+    /// the card without a reading until the next start.
+    #[test]
+    fn a_service_that_refuses_is_replaced_instead_of_pinned_for_the_session() {
+        let dir = TempDir::new("probe-refusal");
+        let curl = write_stand_in_curl(dir.path());
+        let handle = start_probing(&dir, curl.to_string_lossy().into_owned());
+
+        // Nothing answered at `ifconfig.co` when the chain ran, so `ipinfo.io` is the session's
+        // source — and its first reading is the one on the card.
+        let shared = wait_for(&handle, "the pinned endpoint's reading", |shared| {
+            shared
+                .state
+                .egress
+                .as_ref()
+                .is_some_and(|egress| egress.value.endpoint == ProbeEndpoint::IpInfoIo)
+        })
+        .unwrap();
+        assert_eq!(
+            shared.state.egress.unwrap().value.ip,
+            Ipv4Addr::new(10, 2, 0, 2)
+        );
+
+        // Measure lands on the pinned service, which refuses. A request that arrives while a
+        // reading is in flight is dropped, so a manual check is repeated until it is taken.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut reading = None;
+        while Instant::now() < deadline {
+            handle.send(Request::Probe);
+            thread::sleep(Duration::from_millis(100));
+            if let Some(egress) = &handle.snapshot().state.egress
+                && egress.value.endpoint == ProbeEndpoint::IfConfigCo
+            {
+                reading = Some(egress.value.clone());
+                break;
+            }
+        }
+        let reading = reading.expect("the probe did not fall back to another service");
+
+        // The reading is the other service's, and the card names it.
+        assert_eq!(reading.ip, Ipv4Addr::new(146, 70, 48, 13));
+        assert_eq!(reading.country.as_deref(), Some("IE"));
+
+        // The console says what happened: the command line is the one that ran, and the refusal is
+        // the exit code and the status curl reported — not a body we claimed not to understand.
+        let bus = handle.bus();
+        let bus = bus.lock().unwrap();
+        let refused = bus
+            .iter()
+            .find(|invocation| invocation.command_line().contains("ipinfo.io/json"))
+            .expect("the refusal was recorded in the console");
+        assert_eq!(
+            refused.command_line(),
+            probe::command(
+                &curl.to_string_lossy(),
+                ProbeEndpoint::IpInfoIo,
+                probe::Family::V4
+            )
+        );
+        assert!(
+            refused.output().contains("exit code 22"),
+            "{}",
+            refused.output()
+        );
+        assert!(refused.output().contains("429"), "{}", refused.output());
+        // The footer agrees with the line above it: `curl` really did exit 22.
+        assert_eq!(refused.exit_code, Some(22));
         drop(bus);
 
         assert!(handle.shutdown(Duration::from_secs(5)));
