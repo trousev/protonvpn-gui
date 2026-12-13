@@ -16,8 +16,11 @@
 //!   while the tunnel is already up reads the tunnel's own address as its first, so "did it
 //!   change?" answers "no" about a tunnel that is working perfectly. Whether the address moved is
 //!   for the reader to see (`docs/architecture.md` §8).
-//! * the endpoint is picked **once** for the session, so two readings come from the same service
-//!   and a database disagreement cannot look like a state change to the person comparing them.
+//! * the endpoint is picked **once** and kept for as long as it answers, so two readings come from
+//!   the same service and a database disagreement cannot look like a state change to the person
+//!   comparing them. A service that answers with a refusal — `ipinfo.io` rate-limits anonymous
+//!   callers, and a 429 is how it says so — is no longer a source, and the chain picks again; the
+//!   card names the service each reading came from, so the change is visible rather than implied.
 
 use std::net::IpAddr;
 use std::process::Command;
@@ -77,6 +80,23 @@ impl ProbeError {
             Self::Unparseable(body) => i18n.probe_unparseable(body),
         }
     }
+
+    /// The service answered, and its answer was not a reading.
+    ///
+    /// This is a fact about *the service*, not about the path: an HTTP error or an unreadable body
+    /// means the request reached the other end and came back — the network is fine, the source is
+    /// not. Two things follow, and they are the same set of cases: the endpoint stops being the
+    /// session's source (`ipinfo.io` rate-limits anonymous callers, and a 429 is exactly this), and
+    /// a probe that gets an answer is not a *silent* probe to the proxy's gate (§13.1, step 5).
+    pub fn spoke(&self) -> bool {
+        match self {
+            // `curl -f` turns an HTTP error status into exit code 22: the status was received.
+            Self::CurlFailed { code: Some(22), .. } => true,
+            // `curl` succeeded, so something came back; it just was not JSON we can read.
+            Self::Unparseable(_) => true,
+            _ => false,
+        }
+    }
 }
 
 /// A probe pinned to one endpoint.
@@ -109,36 +129,61 @@ impl Probe {
     }
 
     /// Picks an endpoint for real, using `curl`.
-    pub fn choose() -> Option<Self> {
-        Self::choose_with(|endpoint| read(endpoint, Family::V4))
+    pub fn choose(program: &str) -> Option<Self> {
+        Self::choose_with(|endpoint| read(program, endpoint, Family::V4))
     }
 
-    pub fn read(&self, family: Family) -> Result<EgressReading, ProbeError> {
-        read(self.endpoint, family)
+    pub fn read(&self, program: &str, family: Family) -> Result<EgressReading, ProbeError> {
+        read(program, self.endpoint, family)
     }
 
     /// Both families, for the leak check. IPv6 support varies by server, so a failure there is
     /// reported as its own result rather than failing the whole probe.
     pub fn read_both(
         &self,
+        program: &str,
     ) -> (
         Result<EgressReading, ProbeError>,
         Result<EgressReading, ProbeError>,
     ) {
-        (self.read(Family::V4), self.read(Family::V6))
+        (
+            self.read(program, Family::V4),
+            self.read(program, Family::V6),
+        )
     }
 }
 
 /// Asks one endpoint, for real, through `curl`.
-pub fn read(endpoint: ProbeEndpoint, family: Family) -> Result<EgressReading, ProbeError> {
-    let body = curl(endpoint.url(), family)?;
+pub fn read(
+    program: &str,
+    endpoint: ProbeEndpoint,
+    family: Family,
+) -> Result<EgressReading, ProbeError> {
+    let body = curl(program, endpoint.url(), family)?;
     parse(endpoint, &body).ok_or(ProbeError::Unparseable(body))
 }
 
-/// Runs `curl <url>`. Nothing else is ever passed to it.
-pub fn curl(url: &str, family: Family) -> Result<String, ProbeError> {
-    let output = Command::new("curl")
-        .args(["-sS", "--max-time", "8", family.flag(), url])
+/// The command line as it appears in the console. One list of words, so the note and the argv that
+/// was actually executed cannot drift apart.
+pub fn command(program: &str, endpoint: ProbeEndpoint, family: Family) -> String {
+    std::iter::once(program)
+        .chain(args(endpoint.url(), family))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn args(url: &str, family: Family) -> [&str; 6] {
+    // `-f` is not cosmetic. Without it `curl` reports a 429 from a service that is refusing
+    // anonymous callers as a success, and the refusal arrives as a body the parser cannot read —
+    // so the console says the answer was unreadable when the answer said exactly what was wrong.
+    ["-sS", "-f", "--max-time", "8", family.flag(), url]
+}
+
+/// Runs `curl <url>`. Nothing else is ever passed to it. `program` is argv[0] — `curl` in
+/// production, a stand-in in the tests — the same seam [`crate::engine::EngineOptions::curl`] is.
+pub fn curl(program: &str, url: &str, family: Family) -> Result<String, ProbeError> {
+    let output = Command::new(program)
+        .args(args(url, family))
         .output()
         .map_err(|e| ProbeError::CurlMissing(e.to_string()))?;
 
@@ -312,8 +357,35 @@ mod tests {
     }
 
     #[test]
+    fn a_service_that_refuses_answered_and_is_not_a_source() {
+        // What `ipinfo.io` sends a caller it will not serve: `curl -f` turns the status into 22.
+        let refused = ProbeError::CurlFailed {
+            code: Some(22),
+            stderr: "curl: (22) The requested URL returned error: 429".into(),
+        };
+        assert!(refused.spoke());
+        // And a body that came back and is not a reading is the same kind of fact.
+        assert!(ProbeError::Unparseable(r#"{"status":429}"#.into()).spoke());
+
+        // Silence is a fact about the path, not about the service. The proxy's gate counts these.
+        assert!(
+            !ProbeError::CurlFailed {
+                code: Some(28),
+                stderr: "timed out".into()
+            }
+            .spoke()
+        );
+        assert!(!ProbeError::CurlMissing("no curl".into()).spoke());
+    }
+
+    #[test]
     fn the_probe_runs_only_curl_and_only_with_a_url() {
-        // A guard on the shape of the exception: `curl -sS --max-time 8 --ipv4 <url>`, nothing else.
+        // A guard on the shape of the exception: one `curl`, one URL, nothing else — and the line
+        // the console shows is the same list of words the child is started with.
+        assert_eq!(
+            command("curl", ProbeEndpoint::IfConfigCo, Family::V4),
+            "curl -sS -f --max-time 8 --ipv4 https://ifconfig.co/json"
+        );
         let url = ProbeEndpoint::IfConfigCo.url();
         assert!(url.starts_with("https://"));
         assert!(!url.contains(' '));
