@@ -1853,12 +1853,15 @@ impl Engine {
 
     /// Pins the route the CLI's connection is using, or closes the gate with the reason it cannot.
     ///
-    /// The evidence is the kernel's own answer to "which source address would an off-link packet
-    /// use", read now and pinned. There is deliberately no earlier answer to compare it against:
-    /// the application may well have started with the tunnel already up, and then the only route it
-    /// has ever seen *is* the tunnel's. What the pin buys is everything that happens after it —
-    /// every dial and the watchdog re-read it, so a route that moves or disappears closes the gate
-    /// (`docs/architecture.md` §13).
+    /// The evidence is the kernel's own answer to "where would an off-link packet go, from which
+    /// address, and by which interface", read now and pinned. There is deliberately no earlier
+    /// answer to compare it against: the application may well have started with the tunnel already
+    /// up, and then the only route it has ever seen *is* the tunnel's. The one comparison that is
+    /// made is against the main table's ordinary default route: an answer that still leaves by
+    /// that interface is the internet, not a tunnel, however recently the CLI said connected.
+    /// What the pin buys is everything that happens after it — every dial is bound to the pinned
+    /// interface and re-reads the address, and the watchdog does the same, so a route that moves or
+    /// disappears closes the gate (`docs/architecture.md` §13).
     fn arm_socks5(&mut self) {
         if !self.config.socks5.enabled || self.socks5.is_none() {
             return;
@@ -1878,7 +1881,7 @@ impl Engine {
             self.close_gate(spent);
             return;
         }
-        let candidate = match self.route.source() {
+        let candidate = match self.route.claim() {
             Ok(candidate) => candidate,
             Err(error) => {
                 // Nothing was pinned, so nothing is spent: the kernel may simply not have the
@@ -1890,15 +1893,22 @@ impl Engine {
                 return;
             }
         };
-        // Already armed on exactly this address: nothing changed, and the console does not need to
+        // Already armed on exactly this route: nothing changed, and the console does not need to
         // hear it twice.
-        if self.gate.state() == (GateState::Open { source: candidate }) {
+        if self.gate.state()
+            == (GateState::Open {
+                claim: candidate.clone(),
+            })
+        {
             return;
         }
         self.dial_failures = 0;
-        self.gate.open(candidate);
+        self.gate.open(candidate.clone());
         self.publish_socks5();
-        self.note_socks5(self.i18n.engine_socks5_route_pinned(candidate.to_string()));
+        self.note_socks5(
+            self.i18n
+                .engine_socks5_route_pinned(candidate.source.to_string()),
+        );
     }
 
     /// Closes the gate and drops everything it was protecting, without a word. Used where the
@@ -3151,7 +3161,7 @@ esac
             shared.state.connection.value.is_connected()
                 && matches!(
                     shared.socks5.gate.state(),
-                    GateState::Open { source } if source == TUNNEL
+                    GateState::Open { claim } if claim.source == TUNNEL
                 )
         })
         .unwrap();
@@ -3182,7 +3192,7 @@ esac
             shared.state.connection.value.is_connected()
                 && matches!(
                     shared.socks5.gate.state(),
-                    GateState::Open { source } if source == TUNNEL
+                    GateState::Open { claim } if claim.source == TUNNEL
                 )
         })
         .unwrap();
