@@ -607,19 +607,20 @@ people's behalf.
 a second per call and its self-report is not evidence (§8). So the gate is built on the kernel's
 own answer to a question any client asks:
 
-> If an off-link IPv4 packet were sent now, which source address would the kernel use?
+> Where would an off-link IPv4 packet go now, from which source address, and by which interface?
 
-That is a connected UDP socket, never written to, no DNS, dropped immediately
-([`net/route.rs`](../crates/protonvpn-core/src/net/route.rs)). It reveals nothing about how the
-tunnel works — only whether the answer has changed, which is the same evidence the egress probe
-uses, moved from the public address to the local route.
+The first two are a connected UDP socket, never written to, no DNS, dropped immediately
+([`net/route.rs`](../crates/protonvpn-core/src/net/route.rs)). The interface is the one that owns
+that address, read from the kernel's own interface list. It reveals nothing about how the tunnel
+works — only whether the answer has changed, which is the same evidence the egress probe uses,
+moved from the public address to the local route.
 
 | Step | Mechanism | Cost | What it catches |
 |---|---|---|---|
-| 1 | **The pin.** When the CLI reports a connection, the kernel is asked which source address an off-link packet would use, and that answer is pinned. There is deliberately no earlier route to compare it with: an application started while the tunnel is already up has only ever seen the tunnel's own. The pin is what every later step is measured against | one route read | nothing on its own; it is the thing steps 3-6 can contradict |
-| 2 | **The gate opens** on that report and a readable route — `Connected` plus the kernel's answer, and nothing else | one route read | a CLI that says connected while the kernel has no route at all: the gate stays shut with that reason, and the retry loop asks again every two seconds until the kernel answers |
-| 3 | **Every dial** re-reads the route before connecting, and compares the socket's own `local_addr` after connecting — before one byte of the application's is relayed | one route read and one `getsockname`, no packets | the route moving while the dial was in flight (see §13.2 for how wide that window really is) |
-| 4 | **The watchdog** re-reads the route every 200 ms while the gate is open; disagreement closes the gate, drops every relayed connection, and **spends the trust** — the CLI's word is not enough to pin another route. It is a 200 ms poll, and the engine closes the gate on its next turn: a new dial is refused at once and what is already relaying dies within about a quarter of a second | four syscalls, no packets | the tunnel going away, without waiting for a `status` poll — and a `Status: Connected` five minutes old, which must not open the door onto the network the laptop has since joined |
+| 1 | **The pin.** When the CLI reports a connection, the kernel is asked where an off-link packet would go, from which source address and by which interface, and that answer is pinned. There is deliberately no earlier route to compare it with: an application started while the tunnel is already up has only ever seen the tunnel's own. The pin is what every later step is measured against | one route read, one interface lookup and one read of `/proc/net/route` | nothing on its own; it is the thing steps 3-6 can contradict |
+| 2 | **The gate opens** on that report and an answer that does not leave by the interface carrying the main table's ordinary default route — `Connected` plus an answer that is not simply the network the machine was already on. A VPN that is really up takes off-link traffic out of the main table (Proton installs a policy rule and a table of its own); an answer that still leaves by the main table's device is the internet, not a tunnel, whatever the CLI says | one route read, one interface lookup and one read of `/proc/net/route` | a CLI that says connected while the kernel has no route at all, or has only the ordinary one — the race before NetworkManager has installed the tunnel's table: the gate stays shut with that reason, and the retry loop asks again every two seconds until the answer is a tunnel's |
+| 3 | **Every dial** binds its socket to the pinned interface before connecting (`SO_BINDTODEVICE`), then checks the source it got — before one byte of the application's is relayed. The bind is not a prediction: the kernel looks the route up with that interface fixed, so a handshake cannot leave by another one even if the route moved inside the dial; a vanished interface (`ENODEV`) or a route that is gone fails the dial there | one `setsockopt` and one `getsockname`, no route read, no packets | the route moving while the dial was in flight: the window in which the old design could send a handshake by the wrong route is closed |
+| 4 | **The watchdog** re-reads the route every 200 ms while the gate is open; disagreement closes the gate, drops every relayed connection, and **spends the trust** — the CLI's word is not enough to pin another route. It is a 200 ms poll, and the engine closes the gate on its next turn: a new dial is refused at once and what is already relaying dies within about a quarter of a second. It is no longer what keeps packets inside the tunnel — a bound socket cannot fall back to another interface — it is what refuses new dials, drops the relays and tells the user | one route read, no packets | the tunnel going away, without waiting for a `status` poll — and a `Status: Connected` five minutes old, which must not open the door onto the network the laptop has since joined |
 | 5 | **The egress watch** runs the sanctioned `curl` probe (exception #1) every `verify_seconds` (default 30, `0` = off — and nothing at all if the probe itself is switched off in «Опрос») while the CLI says connected: it keeps the Overview's reading current, and two checks in a row that reach nothing at all close the gate. A service that answers with a refusal or with an unreadable body reached something, so it is not one of the two (§8) | one HTTPS request | a path that answers nothing; **not** a tunnel that is routed but carries nothing — that reading is the user's to make, see §13.2 |
 | 6 | **Dial failures** that implicate the path — a timeout or an unreachable network, **twice in a row** — close the gate. A relayed connection clears the count, and so does a destination that answered and said no: both prove the path works | nothing | the same case, noticed sooner |
 
@@ -643,23 +644,25 @@ be superstition rather than safety.
 
 ### 13.2 What it is not, and what it honestly cannot promise
 
-- **The standard library cannot bind a source address before connecting.** This toolchain's
-  `std::net` has no `TcpSocket`, so instead of binding, step 3 checks the address the kernel
-  actually used. The window between the two is not microseconds: the name lookup and the connect
-  sit in it, up to the dial timeout of ten seconds. If the route moves inside that window, the
-  handshake goes out by whatever route exists — the destination address and the machine's real
-  source address go with it, the application's bytes do not, and the connection is refused and
-  reported as soon as the address is checked.
-- **The gate knows one fact: the source address the kernel picks.** A route change that keeps that
-  address — another gateway on the same interface — is invisible to it.
+- **The enforcement is the kernel's, not a check.** Every dial binds its socket to the pinned
+  interface before the route is looked up (`SO_BINDTODEVICE`), so a route that moves between the
+  gate's reading and the connect cannot send the handshake by another interface, and a route that
+  disappears fails the dial. The option is allowed to an unprivileged process since Linux 5.7, on a
+  socket that is not already bound to an interface: each dial makes a fresh one and binds it once.
+  Where the kernel refuses it, the dial fails rather than going out unbound.
+- **The pin is an address and an interface, and the watchdog compares the address.** A route change
+  that keeps the address — another gateway on the same interface, or the same address moved to
+  another interface — is invisible to the watchdog. Dials are still bound to the pinned interface,
+  so an address that moved fails the dial rather than leaving by the new one; the gate is re-pinned
+  only after the CLI reports something that is not a connection.
 - **A tunnel that is routed but carries nothing is not detected.** The earlier design compared the
   egress address with the one read before connecting, and that comparison is gone (§8): it answered
   "no change" about a working tunnel whenever the application started while the tunnel was already
-  up. What is left is the route check, which sees a route that moved or vanished, and the outside
-  check, which sees a path that answers nothing. Between them sits the case they both miss: the
-  kernel keeps answering with the pinned source while packets leave by another way, or the tunnel
-  swallows them without a reply. The relayed connections will hang or die on their own, and the
-  reading on the Overview is what the user has to look at.
+  up. What is left is the route check, which sees a route that moved or vanished, the binding, which
+  keeps packets on the tunnel's interface, and the outside check, which sees a path that answers
+  nothing. The case they all miss is the tunnel that swallows packets without a reply: the relayed
+  connections hang or die on their own, and the reading on the Overview is what the user has to look
+  at.
 - **DNS is the system resolver's**, after the gate and before the dial, exactly as it would be for
   the application without a proxy. We do not add a resolver, and we do not read `/etc/resolv.conf`.
 - **IPv6 destinations are refused** with `0x08` rather than guessed at: a hop the gate cannot pin
@@ -668,8 +671,11 @@ be superstition rather than safety.
 - **Loopback destinations, while the gate is open**, are relayed to the loopback address; they
   never leave the machine. A shut gate refuses them too.
 - **A destination the tunnel does not carry — the router, a NAS, anything on the local network —
-  is refused** (`0x03`), because everything but a loopback address must come from the pinned
-  source. The proxy relays to the internet through the tunnel; it is not a way onto your own LAN.
+  is sent into the tunnel, not onto the LAN.** Every non-loopback dial is bound to the tunnel's
+  interface, so the kernel cannot route it to the local network even though a route exists; the
+  packet leaves encrypted and the far end drops it. It used to be refused with `0x03` before the
+  dial; the bind makes that refusal unnecessary, at the cost of a timeout instead of an immediate
+  answer. The proxy relays to the internet through the tunnel; it is not a way onto your own LAN.
 - **No authentication**, because the listener is loopback-only — and that is exactly the promise
   `ssh -D` makes: any local process, including one belonging to another user of the machine, can
   use the door while it is open. Authentication would not change that; it would only move the
@@ -682,12 +688,13 @@ be superstition rather than safety.
 
 ### 13.3 Where it lives
 
-`socks5.rs` owns the listener, the protocol and the counters; `net/route.rs` owns the one system
-fact. The **gate is written only by the engine** — `open` and `close` are `pub(crate)`, the proxy
-reads the gate and reports `Socks5Event`, and §1's "one writer of state" still holds: the proxy's
-threads send into the same request queue as everything else, and they cannot open the door
-themselves. A close also drops what is already relaying, which is why every path that closes the
-gate goes through one of the engine's two methods rather than touching the gate directly.
+`socks5.rs` owns the listener, the protocol and the counters; `net/route.rs` owns the kernel's
+answer — the source address and the interface it leaves by. The **gate is written only by the
+engine** — `open` and `close` are `pub(crate)`, the proxy reads the gate and reports
+`Socks5Event`, and §1's "one writer of state" still holds: the proxy's threads send into the same
+request queue as everything else, and they cannot open the door themselves. A close also drops what
+is already relaying, which is why every path that closes the gate goes through one of the engine's
+two methods rather than touching the gate directly.
 
 Two deliberate exceptions to the logging rule, both bounded:
 

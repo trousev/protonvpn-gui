@@ -23,6 +23,11 @@ sha2 = "0.11"
 # `format!` cannot, and Russian needs `one` / `few` / `many` where English needs two forms.
 fluent-bundle = "0.16"
 unic-langid = "0.9"
+# `SO_BINDTODEVICE` before a dial, and the interface list the route answer is resolved through.
+# The standard library has no way to set a socket option before connecting, and no way to ask which
+# interface owns an address. Already in the graph through the PTY driver, so the dependency count
+# does not move.
+libc = "0.2"
 
 [build-dependencies]
 # The catalogues are parsed before this crate compiles, so a locale that is missing a message, or
