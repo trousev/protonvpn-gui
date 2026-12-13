@@ -97,6 +97,12 @@ reached two hundred unnoticed otherwise.
 deletions, and no merges without a green `test` check. Every change goes through a pull request. No
 review is required, but CI is.
 
+Dependabot's pull requests merge themselves: `dependabot-automerge.yml` arms auto-merge on each one
+as it opens, and GitHub does the merging when `test` turns green — the protection rule still
+decides, the workflow only asks. A major version bump is left for a person, and so, in practice, is
+a bump that grows the Linux crate graph: the ratchet in `scripts/check-linux-deps.sh` fails it and
+nothing merges that but a raised ceiling.
+
 A release is asked for, not a consequence of `main` moving: `.github/workflows/release.yml` has no
 `push` trigger, and `./scripts/release.sh` dispatches it with `gh workflow run --ref main` using the
 `gh` login already on the machine. The workflow then publishes version `X.Y.N`: `X.Y` is the latest
