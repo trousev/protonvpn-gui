@@ -44,7 +44,7 @@ a fifth without a human decision.
 | `crates/protonvpn-gui/` | UI only: the window, the console pane, the tray, the `.desktop` entries |
 | `crates/protonvpn-core/src/engine.rs` | the one thread that owns state; the only writer of the log bus, the interpreter state, the lease and the proxy's gate |
 | `crates/protonvpn-core/src/socks5.rs` | the local SOCKS5 proxy (exception #3): the protocol, the listener, the counters |
-| `crates/protonvpn-core/src/net/route.rs` | the kernel's source-address answer the proxy's gate is built on — a connected UDP socket that is never written to |
+| `crates/protonvpn-core/src/net/route.rs` | the kernel's route answer the proxy's gate is built on — a connected UDP socket that is never written to, plus the interface it leaves by and the main table's default |
 | `crates/protonvpn-core/src/update.rs` | the AppImage updater (exception #4): the check, the checksum, the swap |
 | `crates/protonvpn-core/i18n/` | the message catalogue — one directory per language, English first |
 | `crates/protonvpn-core/build.rs` | compiles the catalogue and **fails the build** on an incomplete translation |
@@ -197,11 +197,13 @@ Two rules that are easy to get wrong and expensive later:
   and GeoIP consistency checking — kept deliberately, with the evidence that overturned them. Do
   not re-derive the old conclusions from the surrounding text.
 - **The SOCKS5 proxy pins the route and holds it; it does not demand that the route changed.** It
-  opens when the CLI reports a connection, pinning the source address the kernel answers with, and
-  closes — dropping what was relaying — the moment that address moves, vanishes or stops carrying
-  anything. Do not re-introduce a comparison against a "before connecting" route: an application
-  started while the VPN is already up has only ever seen the tunnel's own, and the comparison is
-  what used to keep the proxy **shut** about a perfectly good tunnel (`docs/architecture.md` §13).
+  opens when the CLI reports a connection and the kernel's answer is not the interface carrying the
+  ordinary default route, pinning the source address and that interface; every dial is bound to the
+  interface before it connects, and the gate closes — dropping what was relaying — the moment the
+  address moves, vanishes or stops carrying anything. Do not re-introduce a comparison against a
+  "before connecting" route: an application started while the VPN is already up has only ever seen
+  the tunnel's own, and the comparison is what used to keep the proxy **shut** about a perfectly
+  good tunnel (`docs/architecture.md` §13).
 - **State must be shown with its age** (`updated 3 mins ago`), never as a bare verdict and never
   with the word "stale". See `docs/architecture.md` §7.
 - **The AppImage's file name is a contract.** `ProtonVPN-GUI-<version>-<arch>.AppImage` is how the
@@ -320,6 +322,13 @@ instead of two, taken at startup, on every connect and disconnect, on demand and
 own clock, and shows it as `Current IP` / `Current country` / `Provider` with its age; whether the
 address moved is the user's to notice. The cost is written down rather than hidden: a tunnel that
 is routed but carries nothing is no longer detected (`docs/architecture.md` §13.2).
+
+Then the proxy's second half (§13): the gate refuses to open on an answer that still leaves by the
+main table's ordinary default route, so a CLI that says connected before NetworkManager has
+installed the tunnel's table cannot open it, and every dial binds its socket to the pinned
+interface before connecting (`SO_BINDTODEVICE`). The kernel, not the 200 ms check, is now what keeps
+an established relay off any other interface; the check stays for the card, the refusals and the
+relays it drops.
 
 **Next:** a live `signin` run with real credentials (needs a human — the password prompt is
 captured, the 2FA prompt is not); a live port-forwarding check against a P2P server; a live

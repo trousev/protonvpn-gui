@@ -30,17 +30,19 @@
 use std::collections::HashMap;
 use std::fmt;
 use std::io::{self, Read, Write};
+use std::mem::size_of;
 use std::net::{
     Ipv4Addr, Shutdown, SocketAddr, SocketAddrV4, TcpListener, TcpStream, ToSocketAddrs,
 };
+use std::os::fd::FromRawFd;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::i18n::I18n;
-use crate::net::route::{RouteError, RouteProbe};
+use crate::net::route::{Claim, RouteError, RouteProbe};
 
 /// How long a client has to complete the SOCKS5 handshake before we give up on it.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -136,9 +138,9 @@ impl Closed {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GateState {
     Closed(Closed),
-    /// Relaying is allowed, from `source`, and only while the kernel keeps choosing it.
+    /// Relaying is allowed, from `claim`, and only while the kernel keeps choosing it.
     Open {
-        source: Ipv4Addr,
+        claim: Claim,
     },
 }
 
@@ -163,8 +165,8 @@ impl TunnelGate {
 
     /// Opening and closing are the engine's business alone (`docs/architecture.md` §13.3): the
     /// proxy reads the gate and reports, so `pub(crate)` is the whole enforcement of that rule.
-    pub(crate) fn open(&self, source: Ipv4Addr) {
-        *self.lock() = GateState::Open { source };
+    pub(crate) fn open(&self, claim: Claim) {
+        *self.lock() = GateState::Open { claim };
     }
 
     pub(crate) fn close(&self, reason: Closed) {
@@ -179,17 +181,19 @@ impl TunnelGate {
         matches!(*self.lock(), GateState::Open { .. })
     }
 
-    /// The address a dial must be bound to, or the reason it must not happen at all.
+    /// The route a dial must use, or the reason it must not happen at all.
     ///
-    /// This re-reads the kernel's route on every call, so the answer cannot be older than the
-    /// dial it authorises.
-    pub fn permit(&self) -> Result<Ipv4Addr, Closed> {
+    /// This re-reads the kernel's source address on every call, so the address the dial is checked
+    /// against cannot be older than the dial it authorises. The interface is the one pinned when the
+    /// gate opened: it is what the dial is bound to, and a route that leaves by another one is not
+    /// this route even if it hands out the same address.
+    pub fn permit(&self) -> Result<Claim, Closed> {
         match self.state() {
             GateState::Closed(reason) => Err(reason),
-            GateState::Open { source } => match self.route.source() {
-                Ok(observed) if observed == source => Ok(source),
+            GateState::Open { claim } => match self.route.source() {
+                Ok(observed) if observed == claim.source => Ok(claim),
                 Ok(observed) => Err(Closed::RouteChanged {
-                    expected: source,
+                    expected: claim.source,
                     observed: Some(observed),
                 }),
                 Err(error) => Err(Closed::RouteLost {
@@ -659,8 +663,8 @@ fn session(
 
     // The gate comes first, before a single packet: not even a DNS lookup happens for an
     // application that is not allowed to be online.
-    let source = match gate.permit() {
-        Ok(source) => source,
+    let claim = match gate.permit() {
+        Ok(claim) => claim,
         Err(_reason) => {
             // The watchdog is the reporter: it holds one report per divergence, and a client
             // retrying in a loop must not be able to fill the engine's queue with identical news.
@@ -685,7 +689,12 @@ fn session(
         }
     };
 
-    let upstream = match TcpStream::connect_timeout(&destination.into(), DIAL_TIMEOUT) {
+    let upstream = if destination.ip().is_loopback() {
+        TcpStream::connect_timeout(&destination.into(), DIAL_TIMEOUT)
+    } else {
+        connect_bound(&claim.device, destination, DIAL_TIMEOUT)
+    };
+    let upstream = match upstream {
         Ok(upstream) => upstream,
         Err(error) => {
             stats.failed.fetch_add(1, Ordering::Relaxed);
@@ -700,15 +709,15 @@ fn session(
         }
     };
 
-    // The pin, second half. The standard library cannot bind a source address before connecting,
-    // so the address the kernel actually used is checked here — before a single byte of the
+    // The pin, second half. The dial itself was bound to the pinned interface, so the address the
+    // kernel picked is checked here as the last cheap assertion — before a single byte of the
     // application's is relayed. A mismatch means the route moved in between, and nothing gets
     // through but the handshake that already happened.
     let local = match upstream.local_addr() {
         Ok(SocketAddr::V4(v4)) => Some(v4),
         _ => None,
     };
-    let bound = match verify_source(local, source, destination.ip().is_loopback(), &target) {
+    let bound = match verify_source(local, claim.source, destination.ip().is_loopback(), &target) {
         Ok(bound) => bound,
         Err(event) => {
             stats.failed.fetch_add(1, Ordering::Relaxed);
@@ -744,6 +753,128 @@ fn session(
     let active = Gauge::enter(&stats.active);
     relay(client, upstream, stats, registry, gate);
     drop(active);
+}
+
+/// Opens the upstream socket with the interface fixed **before** the kernel looks the route up.
+///
+/// This is the half of the gate that does not have to trust a check: `SO_BINDTODEVICE` makes the
+/// route lookup use that interface, so a dial cannot leave by another one even if the route moved
+/// between the gate's reading and this call. If the interface is gone the bind fails (`ENODEV`); if
+/// the route is gone the dial fails or times out on that interface. Nothing falls back.
+///
+/// The option is allowed to an unprivileged process since Linux 5.7, on a socket that is not
+/// already bound to an interface — this one is fresh, and this is the only bind it gets. If the
+/// kernel refuses, the dial fails rather than going out unbound.
+fn connect_bound(
+    device: &str,
+    destination: SocketAddrV4,
+    timeout: Duration,
+) -> io::Result<TcpStream> {
+    let fd = unsafe {
+        libc::socket(
+            libc::AF_INET,
+            libc::SOCK_STREAM | libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK,
+            0,
+        )
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // Owned from here: every early return below drops the stream, which closes the descriptor.
+    let stream = unsafe { TcpStream::from_raw_fd(fd) };
+
+    let mut interface = [0u8; libc::IFNAMSIZ];
+    if device.is_empty() || device.len() >= interface.len() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "the interface name does not fit in IFNAMSIZ",
+        ));
+    }
+    interface[..device.len()].copy_from_slice(device.as_bytes());
+    let bound = unsafe {
+        libc::setsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_BINDTODEVICE,
+            interface.as_ptr().cast(),
+            (device.len() + 1) as libc::socklen_t,
+        )
+    };
+    if bound != 0 {
+        return Err(io::Error::last_os_error());
+    }
+
+    let address = libc::sockaddr_in {
+        sin_family: libc::AF_INET as libc::sa_family_t,
+        sin_port: destination.port().to_be(),
+        sin_addr: libc::in_addr {
+            s_addr: u32::from_ne_bytes(destination.ip().octets()),
+        },
+        sin_zero: [0; 8],
+    };
+    let started = unsafe {
+        libc::connect(
+            fd,
+            &address as *const _ as *const libc::sockaddr,
+            size_of::<libc::sockaddr_in>() as libc::socklen_t,
+        )
+    };
+    if started != 0 {
+        let error = io::Error::last_os_error();
+        if error.raw_os_error() != Some(libc::EINPROGRESS) {
+            return Err(error);
+        }
+        wait_until_connected(fd, timeout)?;
+    }
+    stream.set_nonblocking(false)?;
+    Ok(stream)
+}
+
+/// Waits for a non-blocking `connect` to finish, then asks the socket how it went.
+fn wait_until_connected(fd: libc::c_int, timeout: Duration) -> io::Result<()> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let millis = i32::try_from(remaining.as_millis()).unwrap_or(i32::MAX);
+        let mut event = libc::pollfd {
+            fd,
+            events: libc::POLLOUT,
+            revents: 0,
+        };
+        let ready = unsafe { libc::poll(&mut event, 1, millis) };
+        if ready < 0 {
+            let error = io::Error::last_os_error();
+            if error.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(error);
+        }
+        if ready == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "the dial timed out",
+            ));
+        }
+        break;
+    }
+    let mut pending: libc::c_int = 0;
+    let mut length = size_of::<libc::c_int>() as libc::socklen_t;
+    let checked = unsafe {
+        libc::getsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_ERROR,
+            &mut pending as *mut _ as *mut libc::c_void,
+            &mut length,
+        )
+    };
+    if checked != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if pending != 0 {
+        return Err(io::Error::from_raw_os_error(pending));
+    }
+    Ok(())
 }
 
 /// Keeps a counter honest even when what it counts returns early.
@@ -1039,6 +1170,15 @@ mod tests {
     /// An address no interface ever has (TEST-NET-3), so binding to it must fail.
     const NOWHERE: Ipv4Addr = Ipv4Addr::new(203, 0, 113, 7);
 
+    /// The route a test opens the gate on. The interface is the scripted one; nothing on loopback
+    /// is bound to it.
+    fn pinned(source: Ipv4Addr) -> Claim {
+        Claim {
+            device: "proton0".to_string(),
+            source,
+        }
+    }
+
     fn gate_for(route: &Arc<ScriptedRoute>) -> TunnelGate {
         TunnelGate::new(Arc::clone(route) as Arc<dyn RouteProbe>)
     }
@@ -1172,7 +1312,7 @@ mod tests {
             stats,
             ..
         } = proxy(&route);
-        gate.open(TUNNEL);
+        gate.open(pinned(TUNNEL));
         let (echo, _handle) = echo_server();
 
         let (code, mut client) = connect_through(server.addr(), echo);
@@ -1194,7 +1334,7 @@ mod tests {
     fn a_hostname_is_resolved_at_the_proxy() {
         let route = ScriptedRoute::new(TUNNEL);
         let Fixture { server, gate, .. } = proxy(&route);
-        gate.open(TUNNEL);
+        gate.open(pinned(TUNNEL));
         let (echo, _handle) = echo_server();
 
         let mut client = TcpStream::connect(server.addr()).unwrap();
@@ -1224,7 +1364,7 @@ mod tests {
             stats,
             ..
         } = proxy(&route);
-        gate.open(TUNNEL);
+        gate.open(pinned(TUNNEL));
 
         let mut client = TcpStream::connect(server.addr()).unwrap();
         client
@@ -1247,7 +1387,7 @@ mod tests {
     fn a_command_we_do_not_speak_is_refused() {
         let route = ScriptedRoute::new(TUNNEL);
         let Fixture { server, gate, .. } = proxy(&route);
-        gate.open(TUNNEL);
+        gate.open(pinned(TUNNEL));
 
         let mut client = TcpStream::connect(server.addr()).unwrap();
         client
@@ -1274,7 +1414,7 @@ mod tests {
             events,
             ..
         } = proxy(&route);
-        gate.open(TUNNEL);
+        gate.open(pinned(TUNNEL));
 
         route.set(LAN);
         let event = events
@@ -1338,10 +1478,20 @@ mod tests {
     }
 
     #[test]
+    fn a_dial_bound_to_a_missing_interface_never_leaves() {
+        // The bind happens before the route lookup and before a single byte, so an interface that
+        // is not there is refused by the kernel rather than turned into an ordinary dial.
+        let destination = SocketAddrV4::new(NOWHERE, 443);
+        let error = connect_bound("pvpn-nosuch0", destination, Duration::from_secs(1))
+            .expect_err("a missing interface must not produce a socket");
+        assert_eq!(error.raw_os_error(), Some(libc::ENODEV), "{error}");
+    }
+
+    #[test]
     fn dropping_connections_tears_down_a_live_relay() {
         let route = ScriptedRoute::new(TUNNEL);
         let Fixture { server, gate, .. } = proxy(&route);
-        gate.open(TUNNEL);
+        gate.open(pinned(TUNNEL));
         let (echo, _handle) = echo_server();
         let (code, mut client) = connect_through(server.addr(), echo);
         assert_eq!(code, Reply::Success.code());

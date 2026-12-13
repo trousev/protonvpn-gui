@@ -34,6 +34,11 @@ core-route-unreachable-detail = no route to the outside: { $detail }
 # unspecified, loopback, broadcast or multicast address). $address is an IP address — data.
 core-route-unusable = the kernel did not pick a source address: { $address }
 
+# The kernel answered the route question, but the answer leaves by the interface that carries the
+# machine's ordinary default route: the tunnel is not in the path, whatever the CLI says. The gate
+# stays shut and retries. $device is a network interface name — data, never translated.
+core-route-not-tunnel = the kernel's route leaves by { $device }, not through a tunnel
+
 # A saved connection that names a country but no city, as the second line of its row in the
 # connection list. Short: it sits under the name, in a narrow column, beside a city name when there
 # is one.

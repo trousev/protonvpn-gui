@@ -493,9 +493,9 @@ fn socks5_card(app: &App) -> Element<'_, Message> {
     let stats = view.stats.snapshot();
 
     let (tone, headline, advice): (Tone, String, Option<String>) = match view.gate.state() {
-        GateState::Open { source } => (
+        GateState::Open { claim } => (
             Tone::Success,
-            app.i18n.settings_socks5_open(source.to_string()),
+            app.i18n.settings_socks5_open(claim.source.to_string()),
             None,
         ),
         GateState::Closed(reason) => {
