@@ -52,7 +52,15 @@ cd "$REPO_ROOT"
 # `flate2`/`miniz_oxide`, `palette`, `rayon` and the `drm` family — and added 6 (`harfrust`,
 # `core_maths`, `iced_debug`, `iced_program`, `lilt`, `linebender_resource_handle`). Raise this only
 # with the reason in the commit message.
-MAX_CRATES=216
+#
+# The ceiling is 300 by the maintainer's request: headroom, not a measurement. The block above is
+# the measured 216, printed on every run, and the foreign-platform check is untouched. What changed
+# is that the count no longer fails below 300, so up to 84 crates can arrive through a dependabot
+# group without anyone editing this number — the trade asked for, since a group that adds a few
+# crates should not need a hand edit before it can merge. The cost is that the ratchet stops being
+# a trigger and becomes a report; lower this back toward the measurement when that is worth more
+# than the churn.
+MAX_CRATES=300
 
 HOST_TRIPLE="$(rustc -vV | sed -n 's/^host: //p')"
 if [[ -z "$HOST_TRIPLE" ]]; then
