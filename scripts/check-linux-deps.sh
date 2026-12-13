@@ -23,7 +23,14 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$REPO_ROOT"
 
-# The Linux closure: 213 as of sha2 0.11, a dependabot bump from 0.10.9. The major version moved the
+# The Linux closure: 216 as of the ksni 0.3.7 group bump, which also took serde_json 1.0.154 and
+# sha2 0.11.1 and moved nothing. Only `ksni` grew the graph: a patch release that made `arc-swap`
+# and `crossbeam-queue` unconditional dependencies, `arc-swap` bringing `rustversion`, which the
+# lock already held for another platform and no Linux build compiled before. None of the three is
+# reachable from our code; they are the price of the tray crate staying current instead of being
+# pinned below a patch release over a number. No feature of ours arrived with them — this is a
+# decision to keep the dependency fresh, not a gain, and it is recorded as one.
+# Before that: 213 as of sha2 0.11, a dependabot bump from 0.10.9. The major version moved the
 # crate onto `digest` 0.11, which retired `generic-array` — nowhere else in the graph — and brought
 # `hybrid-array` and `const-oid` in its place: two crates where there was one, which is the
 # whole of the growth. Nothing of ours moved with it; `sha256_file` reads the same against the new
@@ -45,7 +52,7 @@ cd "$REPO_ROOT"
 # `flate2`/`miniz_oxide`, `palette`, `rayon` and the `drm` family — and added 6 (`harfrust`,
 # `core_maths`, `iced_debug`, `iced_program`, `lilt`, `linebender_resource_handle`). Raise this only
 # with the reason in the commit message.
-MAX_CRATES=213
+MAX_CRATES=216
 
 HOST_TRIPLE="$(rustc -vV | sed -n 's/^host: //p')"
 if [[ -z "$HOST_TRIPLE" ]]; then
