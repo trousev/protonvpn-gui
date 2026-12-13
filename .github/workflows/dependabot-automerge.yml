@@ -41,7 +41,11 @@ jobs:
             echo "a major bump is a decision, not a chore: leaving this one for a person"
             exit 0
           fi
-          gh pr merge --auto --squash "$PR_URL"
+          # Arming can be refused with "Pull request is in clean status" — seen once, on #20, when
+          # the merge was already possible and GitHub's merge state had not settled. A merge now is
+          # the same request answered without the wait, and it is what the pull request wanted
+          # anyway.
+          gh pr merge --auto --squash "$PR_URL" || gh pr merge --squash "$PR_URL"
         env:
           PR_URL: ${{ github.event.pull_request.html_url }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
