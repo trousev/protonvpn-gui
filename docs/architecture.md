@@ -305,16 +305,26 @@ What the reading is still good for:
 > `Server: … in <city>` line is therefore **dropped**: it would raise false alarms.
 > Country and city are worth *displaying*; they are not evidence.
 
-Endpoint rule: the endpoint is picked **once** for the session, so two readings come from the same
-service and a database disagreement cannot look like a state change to the person comparing them.
-The application itself keeps one reading and compares nothing.
+Endpoint rule: the endpoint is picked **once** and kept for as long as it answers, so two readings
+come from the same service and a database disagreement cannot look like a state change to the
+person comparing them. The application itself keeps one reading and compares nothing.
+
+A service that refuses is not a source. `ipinfo.io` rate-limits anonymous callers and answers `429
+Rate limit hit`; `curl` without `-f` calls that a success, so the refusal used to arrive as a body
+the parser could not read — the console said the answer could not be parsed when the answer said
+exactly what was wrong — and the session stayed pinned to that service for the rest of its life.
+`curl -f` now turns an HTTP error into exit code 22, the console shows the status the service
+returned, and the chain picks another service at once. The card names the service each reading came
+from, so a replacement is visible rather than implied. A refusal is also **not silence**: the
+request reached the other end and came back, so it says nothing about the path and must not count
+toward the proxy's two unanswered checks (§13.1, step 5).
 
 Candidate endpoints (all keyless), returning JSON. Use a small fallback chain:
 
 | Endpoint | Fields | Notes |
 |---|---|---|
 | `https://ifconfig.co/json` | `ip`, `country_iso`, `asn`, `asn_org` | richest; ASN is the most useful field |
-| `https://ipinfo.io/json` | `ip`, `city`, `region`, `country`, `org`, `loc`, `timezone` | rate-limited |
+| `https://ipinfo.io/json` | `ip`, `city`, `region`, `country`, `org`, `loc`, `timezone` | rate-limited; a refusal replaces it |
 | `https://ifconfig.me/all.json` | `ip_addr`, `user_agent`, `port`, `method` | thinnest |
 
 ---
@@ -610,7 +620,7 @@ uses, moved from the public address to the local route.
 | 2 | **The gate opens** on that report and a readable route — `Connected` plus the kernel's answer, and nothing else | one route read | a CLI that says connected while the kernel has no route at all: the gate stays shut with that reason, and the retry loop asks again every two seconds until the kernel answers |
 | 3 | **Every dial** re-reads the route before connecting, and compares the socket's own `local_addr` after connecting — before one byte of the application's is relayed | one route read and one `getsockname`, no packets | the route moving while the dial was in flight (see §13.2 for how wide that window really is) |
 | 4 | **The watchdog** re-reads the route every 200 ms while the gate is open; disagreement closes the gate, drops every relayed connection, and **spends the trust** — the CLI's word is not enough to pin another route. It is a 200 ms poll, and the engine closes the gate on its next turn: a new dial is refused at once and what is already relaying dies within about a quarter of a second | four syscalls, no packets | the tunnel going away, without waiting for a `status` poll — and a `Status: Connected` five minutes old, which must not open the door onto the network the laptop has since joined |
-| 5 | **The egress watch** runs the sanctioned `curl` probe (exception #1) every `verify_seconds` (default 30, `0` = off — and nothing at all if the probe itself is switched off in «Опрос») while the CLI says connected: it keeps the Overview's reading current, and two checks in a row that reach nothing at all close the gate | one HTTPS request | a path that answers nothing; **not** a tunnel that is routed but carries nothing — that reading is the user's to make, see §13.2 |
+| 5 | **The egress watch** runs the sanctioned `curl` probe (exception #1) every `verify_seconds` (default 30, `0` = off — and nothing at all if the probe itself is switched off in «Опрос») while the CLI says connected: it keeps the Overview's reading current, and two checks in a row that reach nothing at all close the gate. A service that answers with a refusal or with an unreadable body reached something, so it is not one of the two (§8) | one HTTPS request | a path that answers nothing; **not** a tunnel that is routed but carries nothing — that reading is the user's to make, see §13.2 |
 | 6 | **Dial failures** that implicate the path — a timeout or an unreachable network, **twice in a row** — close the gate. A relayed connection clears the count, and so does a destination that answered and said no: both prove the path works | nothing | the same case, noticed sooner |
 
 A dial the gate refuses gets SOCKS5 reply `0x02` (not allowed by ruleset); the other replies are
